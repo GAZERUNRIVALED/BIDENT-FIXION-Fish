@@ -153,13 +153,11 @@ jobs:
 
       - name: Upload APKs (${{ matrix.chunk.number }})
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.repository == 'yuzono/anime-extensions'
         with:
            name: "individual-apks-${{ matrix.chunk.number }}"
            path: |
              **/*.apk
              **/build/keiyoushi-source-info.json
-           retention-days: 1
            retention-days: 7
  
       - name: Clean up CI files
