@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.id.anichin
 
+import android.util.Log
 import aniyomi.lib.dailymotionextractor.DailymotionExtractor
 import aniyomi.lib.doodextractor.DoodExtractor
 import aniyomi.lib.okruextractor.OkruExtractor
@@ -12,17 +13,54 @@ import keiyoushi.annotation.Source
 import keiyoushi.lib.autoUnpacker
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.get
+import keiyoushi.utils.parallelCatchingFlatMapBlocking
+import keiyoushi.utils.useAsJsoup
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Response
+import org.jsoup.nodes.Element
+import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * Anichin (WordPress / AnimeStream theme).
  * Catalog, search, details and the episode list come from [AnimeStream];
- * this class only maps each mirror (embed URL) to an extractor.
+ * this class maps each mirror (embed URL) to an extractor.
  */
 @Source
 abstract class Anichin : AnimeStream() {
 
+    // ============================== Cover =================================
+
+    /**
+     * The original Lua plugin reads `src` first and then `data-src`, and that works on this site.
+     * The theme default prefers `data-src`/`srcset` and returns an empty string when they are blank,
+     * so pick the first attribute that holds a real (non-placeholder) http(s) URL instead.
+     */
+    override fun Element.getImageUrl(): String? {
+        val direct = IMG_ATTRS.firstNotNullOfOrNull { cleanImageUrl(attr(it)) }
+        if (direct != null) return direct.substringBefore("?resize")
+
+        val fromSrcset = SRCSET_ATTRS.firstNotNullOfOrNull { name ->
+            cleanImageUrl(attr(name).substringBefore(",").trim().substringBefore(" "))
+        }
+        return fromSrcset?.substringBefore("?resize")
+    }
+
+    private fun cleanImageUrl(raw: String): String? {
+        val value = raw.trim()
+        if (value.isEmpty() || value.startsWith("data:")) return null
+        val url = when {
+            value.startsWith("http") -> value
+            value.startsWith("//") -> "https:$value"
+            value.startsWith("/") -> baseUrl.trimEnd('/') + value
+            else -> return null
+        }
+        return url.takeUnless { PLACEHOLDER_REGEX.containsMatchIn(it) }
+    }
+
     // ============================ Video Links =============================
+
+    // Do not require `data-index`: only skip the empty "choose a server" option.
+    override fun videoListSelector() = "select.mirror option[value]:not([value=\"\"]), ul.mirror a[data-em]"
 
     private val dailymotionExtractor by lazy { DailymotionExtractor(client, headers) }
     private val doodExtractor by lazy { DoodExtractor(client) }
@@ -32,6 +70,52 @@ abstract class Anichin : AnimeStream() {
         StreamWishExtractor(client, headers.newBuilder().set("Referer", "$baseUrl/").build())
     }
     private val vidGuardExtractor by lazy { VidGuardExtractor(client) }
+
+    override fun videoListParse(response: Response): List<Video> {
+        val doc = response.useAsJsoup()
+        val errors = ConcurrentLinkedQueue<String>()
+
+        val mirrors = doc.select(videoListSelector())
+        val fromMirrors = mirrors.parallelCatchingFlatMapBlocking { element ->
+            val name = element.text().trim().ifBlank { "Server" }
+            val hosterUrl = try {
+                getHosterUrl(element)
+            } catch (e: Exception) {
+                errors += "$name: ${e.brief()}"
+                return@parallelCatchingFlatMapBlocking emptyList<Video>()
+            }
+            fetchVideos(hosterUrl, name, errors)
+        }
+        if (fromMirrors.isNotEmpty()) return fromMirrors
+
+        // Fallback: no usable mirror list, try the iframe(s) embedded directly in the page.
+        val iframes = doc.select(PLAYER_IFRAME_SELECTOR)
+            .map { it.attr("abs:src") }
+            .filter { it.startsWith("http") }
+            .distinct()
+        val fromIframes = iframes.parallelCatchingFlatMapBlocking { url -> fetchVideos(url, "Server", errors) }
+        if (fromIframes.isNotEmpty()) return fromIframes
+
+        // Nothing worked: surface why instead of a bare "no videos found".
+        val summary = "Anichin: mirror=${mirrors.size}, select.mirror=${doc.select("select.mirror").size}, " +
+            "iframe=${iframes.size}. " + errors.take(4).joinToString("; ")
+        Log.e("Anichin", summary)
+        throw Exception(summary.take(400))
+    }
+
+    private suspend fun fetchVideos(url: String, name: String, errors: MutableCollection<String>): List<Video> {
+        val host = url.toHttpUrlOrNull()?.host ?: "?"
+        return try {
+            getVideoList(url, name).also {
+                if (it.isEmpty()) errors += "$name ($host): kosong"
+            }
+        } catch (e: Exception) {
+            errors += "$name ($host): ${e.brief()}"
+            emptyList()
+        }
+    }
+
+    private fun Throwable.brief() = "${javaClass.simpleName} ${message.orEmpty().take(80)}".trim()
 
     override suspend fun getVideoList(url: String, name: String): List<Video> {
         val host = url.toHttpUrlOrNull()?.host?.lowercase() ?: return emptyList()
@@ -96,6 +180,16 @@ abstract class Anichin : AnimeStream() {
     }
 
     companion object {
+        private val IMG_ATTRS = listOf("src", "data-src", "data-lazy-src", "data-original")
+        private val SRCSET_ATTRS = listOf("srcset", "data-srcset", "data-lazy-srcset")
+        private val PLACEHOLDER_REGEX = Regex(
+            """(placeholder|loading|blank|spacer|transparent)[^/]*\.(gif|png|svg|jpe?g|webp)""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private const val PLAYER_IFRAME_SELECTOR =
+            "#pembed iframe, .player-embed iframe, .video-content iframe, #embed_holder iframe, .megavid iframe"
+
         // Hosts the original Lua plugin found dead or undecodable.
         private val SKIP_HOSTS = setOf(
             "rubyvidhub.com",
